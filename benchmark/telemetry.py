@@ -74,39 +74,43 @@ class TelemetryPublisher:
 
     def _send(self, source):
         pending = self.queues[source]
-        while not self.stopping.is_set():
-            try:
-                observation = pending.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            conn = None
-            try:
-                cls = http.client.HTTPSConnection if self.url.scheme == 'https' else http.client.HTTPConnection
-                conn = cls(self.url.hostname, self.url.port, timeout=2, source_address=(source, 0))
-                with self.lock:
-                    stopping = self.stopping.is_set()
-                    if not stopping:
-                        self.connections[source] = conn
-                if stopping:
-                    self._drop('drain deadline')
+        cls = http.client.HTTPSConnection if self.url.scheme == 'https' else http.client.HTTPConnection
+        conn = cls(self.url.hostname, self.url.port, timeout=2, source_address=(source, 0))
+        with self.lock:
+            self.connections[source] = conn
+        last_response = time.monotonic()
+        try:
+            while not self.stopping.is_set():
+                try:
+                    observation = pending.get(timeout=0.05)
+                except queue.Empty:
+                    if conn.sock is not None and time.monotonic() - last_response >= 5:
+                        conn.close()
                     continue
-                conn.request('POST', '/observations', body=json.dumps(observation, allow_nan=False),
-                             headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.token})
-                response = conn.getresponse()
-                response.read()
-                if not 200 <= response.status < 300:
-                    self._drop(f'HTTP {response.status}')
-                else:
-                    with self.lock:
-                        self.delivered += 1
-            except (OSError, http.client.HTTPException, ValueError) as exc:
-                self._drop(type(exc).__name__)
-            finally:
-                if conn is not None:
+                try:
+                    if self.stopping.is_set():
+                        self._drop('drain deadline')
+                        continue
+                    conn.request('POST', '/observations', body=json.dumps(observation, allow_nan=False),
+                                 headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.token})
+                    response = conn.getresponse()
+                    response.read()
+                    last_response = time.monotonic()
+                    if not 200 <= response.status < 300:
+                        self._drop(f'HTTP {response.status}')
+                    else:
+                        with self.lock:
+                            self.delivered += 1
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    # A lost response may follow a successful ingest. Reconnect on the next item.
                     conn.close()
-                with self.lock:
-                    self.connections.pop(source, None)
-                pending.task_done()
+                    self._drop(type(exc).__name__)
+                finally:
+                    pending.task_done()
+        finally:
+            conn.close()
+            with self.lock:
+                self.connections.pop(source, None)
 
     def close(self, timeout=5):
         deadline = time.monotonic() + max(0, timeout - 2)
@@ -116,12 +120,12 @@ class TelemetryPublisher:
         with self.lock:
             connections = list(self.connections.values())
         for conn in connections:
-            if conn.sock is not None:
+            sock = conn.sock
+            if sock is not None:
                 try:
-                    conn.sock.shutdown(socket.SHUT_RDWR)
+                    sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-                conn.close()
         for pending in self.queues.values():
             while True:
                 try:
