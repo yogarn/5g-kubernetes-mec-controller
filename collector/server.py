@@ -213,10 +213,20 @@ def make_handler(collector: Collector, token: str):
     """Build HTTP request handler exposing collector read endpoints and authenticated /observations."""
 
     class Handler(BaseHTTPRequestHandler):
-        def reply(self, status: int, body: bytes = b'', content_type: str = 'text/plain; charset=utf-8'):
+        protocol_version = 'HTTP/1.1'
+        timeout = 10
+
+        def log_request(self, code='-', size='-'):
+            if self.command != 'POST' or code != 202:
+                super().log_request(code, size)
+
+        def reply(self, status: int, body: bytes = b'', content_type: str = 'text/plain; charset=utf-8',
+                  *, close=False):
             self.send_response(status)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
+            if close:
+                self.send_header('Connection', 'close')
             self.end_headers()
             self.wfile.write(body)
 
@@ -225,21 +235,26 @@ def make_handler(collector: Collector, token: str):
 
         def do_POST(self):
             if self.path != '/observations':
-                self.reply(404)
+                self.reply(404, close=True)
                 return
             if not hmac.compare_digest(self.headers.get('Authorization', '').encode('utf-8'), ('Bearer ' + token).encode('utf-8')):
                 collector.reject()
-                self.reply(401)
+                self.reply(401, close=True)
                 return
             try:
                 obs = _read_observation_body(self)
             except (ValueError, UnicodeError, OverflowError):
                 collector.reject()
-                self.reply(400)
+                self.reply(400, close=True)
                 return
             self.reply(202 if collector.ingest(obs) else 400)
 
     return Handler
+
+
+class TelemetryHTTPServer(ThreadingHTTPServer):
+    # UEs can open connections together at a phase transition.
+    request_queue_size = 128
 
 
 def main():
@@ -260,7 +275,8 @@ def main():
             time.sleep(settings['mapping_refresh_seconds'])
 
     threading.Thread(target=refresh_loop, daemon=True).start()
-    ThreadingHTTPServer(('', 8080), make_handler(collector, token)).serve_forever()
+    with TelemetryHTTPServer(('', 8080), make_handler(collector, token)) as server:
+        server.serve_forever()
 
 
 if __name__ == '__main__':
