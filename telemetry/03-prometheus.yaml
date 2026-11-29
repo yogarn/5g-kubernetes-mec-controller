@@ -129,6 +129,7 @@ data:
       # Scrape UE Telemetry Collector in placement namespace
       - job_name: 'ue-telemetry'
         scrape_interval: 15s
+        scrape_timeout: 3s
         static_configs:
           - targets: ['ue-telemetry.placement.svc.cluster.local:8080']
 
