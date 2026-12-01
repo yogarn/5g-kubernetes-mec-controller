@@ -85,6 +85,8 @@ class Collector:
         upf_mapping = map_upf_sessions(smf, self.settings['upf_nodes'])
         with self.lock:
             self.upf_mapping, self.upf_mapping_time = upf_mapping, self.clock()
+        # Legacy gNB map, kept for the per-gNB metrics. Placement and scaling
+        # only use the UPF map above.
         amf = fetch(self.settings['amf_url'])
         mapping = join_sessions(smf, amf, self.settings['gnb_nodes'])
         with self.lock:

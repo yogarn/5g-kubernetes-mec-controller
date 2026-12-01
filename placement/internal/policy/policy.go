@@ -231,8 +231,7 @@ func SelectDescheduleCandidate(nodes []Node, requests map[string]float64, counts
 				sourceScore = score
 			}
 		} else {
-			// Older scoring path without pod shares. Not used by the final runs,
-			// which all set pod_share_scoring: true.
+			// Legacy path without pod shares. Unused: every run sets pod_share_scoring: true.
 			placementNodes = SubtractNodeAllocation(nodes, source, requests)
 			if score, ok := ranked[source]; ok {
 				sourceScore = score

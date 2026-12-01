@@ -16,8 +16,8 @@ type Settings struct {
 	Manifest                  string             `yaml:"manifest"`
 	Namespace                 string             `yaml:"namespace"`
 	PrometheusURL             string             `yaml:"prometheus_url"`
-	Mode                      string             `yaml:"mode"`   // info: not read by any logic, the controller is always mobility-aware
-	Mutate                    bool               `yaml:"mutate"` // info: only printed at startup
+	Mode                      string             `yaml:"mode"`   // legacy, unused: the controller is always mobility-aware
+	Mutate                    bool               `yaml:"mutate"` // legacy, only logged at startup
 	EligibleNodes             []string           `yaml:"eligible_nodes"`
 	CPUUtilizationQuery       string             `yaml:"cpu_utilization_query"`
 	MobilityQuery             string             `yaml:"mobility_query"`
