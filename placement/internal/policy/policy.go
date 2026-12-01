@@ -64,7 +64,7 @@ func finiteNonNeg(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
 }
 
-// RankNodes implements the exact same resource headroom + traffic locality score as controller/policy.py.
+// RankNodes scores every ready, unsaturated node by resource headroom and traffic locality.
 func RankNodes(nodes []Node, requests map[string]float64, saturation, localityWeight float64, weights map[string]float64, podShares ...map[string]float64) (map[string]float64, error) {
 	if err := config.ValidateResourceWeights(weights); err != nil {
 		return nil, err
