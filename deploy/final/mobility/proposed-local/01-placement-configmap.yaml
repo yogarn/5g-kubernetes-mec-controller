@@ -4,47 +4,135 @@ metadata:
   name: placement-controller-config
   namespace: placement
 data:
-  config.yaml: "manifest: /etc/placement/manifest.yaml\nprometheus_url: http://placement-prometheus.placement.svc:9090\n\
-    mode: mobility-aware\nmutate: true\neligible_nodes:\n- gnb1\n- gnb-2\n- gnb-3\n\
-    zero_locality_nodes: []\ncpu_utilization_query: 1 - avg by (node) (rate(node_cpu_seconds_total{job=\"\
-    node-exporter\",mode=\"idle\",node=~\"gnb1|gnb-2|gnb-3\"}[1m]))\nmobility_query:\
-    \ ue_request_upf_placement_window_attempts{job=\"ue-telemetry-placement\",node=~\"\
-    gnb1|gnb-2|gnb-3\"}\n  / 5\nlocality_weight: 0.4\ndeschedule_interval_seconds:\
-    \ 30.0\nresource_weights:\n  cpu: 0.5\n  memory: 0.5\npod_share_scoring: true\n\
-    namespace: services\n"
-  manifest.yaml: "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: mec-placement-pedestrian-detection\n\
-    \  namespace: services\nspec:\n  replicas: 6\n  selector:\n    matchLabels:\n\
-    \      app: mec-placement-pedestrian-detection\n      mec-replica: managed\n \
-    \ template:\n    metadata:\n      labels:\n        app: mec-placement-pedestrian-detection\n\
-    \        mec-replica: managed\n      annotations:\n        cni.projectcalico.org/ipv4pools:\
-    \ '[\"mec-campaign-reserved\"]'\n    spec:\n      terminationGracePeriodSeconds:\
-    \ 60\n      schedulerName: mec-placement-scheduler\n      affinity:\n        nodeAffinity:\n\
-    \          requiredDuringSchedulingIgnoredDuringExecution:\n            nodeSelectorTerms:\n\
-    \            - matchFields:\n              - key: metadata.name\n            \
-    \    operator: In\n                values:\n                - gnb1\n         \
-    \   - matchFields:\n              - key: metadata.name\n                operator:\
-    \ In\n                values:\n                - gnb-2\n            - matchFields:\n\
-    \              - key: metadata.name\n                operator: In\n          \
-    \      values:\n                - gnb-3\n      containers:\n      - name: pedestrian-detection\n\
-    \        image: 10.34.211.140:30500/pedestrian-detection@sha256:5245d82fcec53c68db02844135a38eed05e7ee263b987571d38e16d1f4e0d269\n\
-    \        imagePullPolicy: IfNotPresent\n        lifecycle:\n          preStop:\n\
-    \            exec:\n              command:\n              - /bin/sh\n        \
-    \      - -c\n              - sleep 35\n        ports:\n        - name: http\n\
-    \          containerPort: 5000\n        - name: health\n          containerPort:\
-    \ 5001\n        resources:\n          requests:\n            cpu: 500m\n     \
-    \       memory: 256Mi\n          limits:\n            cpu: '1'\n            memory:\
-    \ 512Mi\n        readinessProbe:\n          httpGet:\n            path: /ready\n\
-    \            port: health\n        livenessProbe:\n          httpGet:\n      \
-    \      path: /health\n            port: health\n        env:\n        - name:\
-    \ HTTP_THREADS\n          value: '5'\n        - name: ORT_THREADS\n          value:\
-    \ '1'\n        - name: HEALTH_PORT\n          value: '5001'\n        - name: POD_NAME\n\
-    \          valueFrom:\n            fieldRef:\n              fieldPath: metadata.name\n\
-    \        - name: NODE_NAME\n          valueFrom:\n            fieldRef:\n    \
-    \          fieldPath: spec.nodeName\n        startupProbe:\n          httpGet:\n\
-    \            path: /ready\n            port: health\n          periodSeconds:\
-    \ 2\n          failureThreshold: 60\n---\napiVersion: v1\nkind: Service\nmetadata:\n\
-    \  name: mec-placement-pedestrian-detection\n  namespace: services\nspec:\n  type:\
-    \ NodePort\n  externalTrafficPolicy: Cluster\n  internalTrafficPolicy: Cluster\n\
-    \  sessionAffinity: None\n  selector:\n    app: mec-placement-pedestrian-detection\n\
-    \  ports:\n  - name: http\n    port: 5000\n    targetPort: http\n    protocol:\
-    \ TCP\n  trafficDistribution: PreferClose\n"
+  config.yaml: |
+    manifest: /etc/placement/manifest.yaml
+    prometheus_url: http://placement-prometheus.placement.svc:9090
+    mode: mobility-aware
+    mutate: true
+    eligible_nodes:
+    - gnb1
+    - gnb-2
+    - gnb-3
+    zero_locality_nodes: []
+    cpu_utilization_query: 1 - avg by (node) (rate(node_cpu_seconds_total{job="node-exporter",mode="idle",node=~"gnb1|gnb-2|gnb-3"}[1m]))
+    mobility_query: ue_request_upf_placement_window_attempts{job="ue-telemetry-placement",node=~"gnb1|gnb-2|gnb-3"}
+      / 5
+    locality_weight: 0.4
+    deschedule_interval_seconds: 30.0
+    resource_weights:
+      cpu: 0.5
+      memory: 0.5
+    pod_share_scoring: true
+    namespace: services
+  manifest.yaml: |
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: mec-placement-pedestrian-detection
+      namespace: services
+    spec:
+      replicas: 6
+      selector:
+        matchLabels:
+          app: mec-placement-pedestrian-detection
+          mec-replica: managed
+      template:
+        metadata:
+          labels:
+            app: mec-placement-pedestrian-detection
+            mec-replica: managed
+          annotations:
+            cni.projectcalico.org/ipv4pools: '["mec-campaign-reserved"]'
+        spec:
+          terminationGracePeriodSeconds: 60
+          schedulerName: mec-placement-scheduler
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                - matchFields:
+                  - key: metadata.name
+                    operator: In
+                    values:
+                    - gnb1
+                - matchFields:
+                  - key: metadata.name
+                    operator: In
+                    values:
+                    - gnb-2
+                - matchFields:
+                  - key: metadata.name
+                    operator: In
+                    values:
+                    - gnb-3
+          containers:
+          - name: pedestrian-detection
+            image: 10.34.211.140:30500/pedestrian-detection@sha256:5245d82fcec53c68db02844135a38eed05e7ee263b987571d38e16d1f4e0d269
+            imagePullPolicy: IfNotPresent
+            lifecycle:
+              preStop:
+                exec:
+                  command:
+                  - /bin/sh
+                  - -c
+                  - sleep 35
+            ports:
+            - name: http
+              containerPort: 5000
+            - name: health
+              containerPort: 5001
+            resources:
+              requests:
+                cpu: 500m
+                memory: 256Mi
+              limits:
+                cpu: '1'
+                memory: 512Mi
+            readinessProbe:
+              httpGet:
+                path: /ready
+                port: health
+            livenessProbe:
+              httpGet:
+                path: /health
+                port: health
+            env:
+            - name: HTTP_THREADS
+              value: '5'
+            - name: ORT_THREADS
+              value: '1'
+            - name: HEALTH_PORT
+              value: '5001'
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            startupProbe:
+              httpGet:
+                path: /ready
+                port: health
+              periodSeconds: 2
+              failureThreshold: 60
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: mec-placement-pedestrian-detection
+      namespace: services
+    spec:
+      type: NodePort
+      externalTrafficPolicy: Cluster
+      internalTrafficPolicy: Cluster
+      sessionAffinity: None
+      selector:
+        app: mec-placement-pedestrian-detection
+      ports:
+      - name: http
+        port: 5000
+        targetPort: http
+        protocol: TCP
+      trafficDistribution: PreferClose
