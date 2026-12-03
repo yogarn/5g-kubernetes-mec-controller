@@ -148,12 +148,25 @@ for n in 1 2 3; do kubectl -n $NS rollout status deployment/mec-envoy-gnb-$n --t
 ```
 
 If a Deployment was already running and you rebuilt its `:latest` image, `apply`
-does not pull it again. Restart it:
+does not pull it again. Restart it (only then; a healthy Deployment does not need
+it). These three Deployments use `strategy: Recreate`, so each one is down from
+the moment the old Pod stops until the new Pod is ready (`0/1` in
+`kubectl get deploy` meanwhile), and the image is pulled again on every start.
+Wait for the rollouts before going on:
 
 ```bash
 source "$MEC_REPO/deploy/final/env.sh"
 kubectl -n placement rollout restart deployment/ue-telemetry deployment/placement-controller deployment/vertical-offloader
+kubectl -n placement rollout status deployment/ue-telemetry --timeout=180s
+kubectl -n placement rollout status deployment/placement-controller --timeout=180s
+kubectl -n placement rollout status deployment/vertical-offloader --timeout=180s
 ```
+
+If a rollout times out, nothing replaces the stopped Pod, so that component stays
+down. Look at `kubectl -n placement get pods` and
+`kubectl -n placement describe deployment <name>`; the usual causes are an image
+tag missing from the registry, a missing `ue-telemetry-token` Secret, or (for
+`ue-telemetry`) no node labelled `site=core`.
 
 Give Prometheus about a minute to scrape before the first run: the adapter
 metrics only appear once the `ue-telemetry` and `kubelet-cadvisor` jobs have
