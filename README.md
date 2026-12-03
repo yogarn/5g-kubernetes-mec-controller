@@ -150,10 +150,15 @@ kubectl -n placement rollout status deployment/placement-controller --timeout=18
 kubectl apply -f offloader/manifest.yaml
 kubectl -n placement rollout status deployment/vertical-offloader --timeout=180s
 kubectl apply -f offloader/core-backend.yaml
+kubectl -n $NS scale deployment/$APP-core --replicas=3
 kubectl -n $NS rollout status deployment/$APP-core --timeout=240s
 kubectl apply -f offloader/envoy-ingress.yaml
 for n in 1 2 3; do kubectl -n $NS rollout status deployment/mec-envoy-gnb-$n --timeout=180s; done
 ```
+
+The explicit `scale` is there because `kubectl apply` does not undo a replica
+count that was changed live: after a `-local` method the Core pool is at 0, and
+`apply` would leave it there.
 
 If a Deployment was already running and you rebuilt its `:latest` image, `apply`
 does not pull it again. Restart it (only then; a healthy Deployment does not need
@@ -366,8 +371,10 @@ source "$MEC_REPO/deploy/final/env.sh"
 kubectl -n placement port-forward --address 127.0.0.1 svc/vertical-offloader-admin 18086:8086
 ```
 
-Then check the offloader (three sites, `core_ready_endpoints: 3` each) and the
-Core pool size (3):
+Then check the offloader (three sites, all `active_route: LOCAL`) and the Core
+pool size. It is 3 on a freshly deployed platform and 0 if the last run ended on
+a `-local` method; that is fine, because every `-local` and `-vertical` method
+sets the pool itself with `core_pool`:
 
 ```bash
 source "$MEC_REPO/deploy/final/env.sh"
@@ -480,7 +487,9 @@ source "$MEC_REPO/deploy/final/env.sh"
 ue_run mobility/proposed-local
 ```
 
-`mobility/baseline-vertical` (default scheduler, offload). A managed Pod that
+`mobility/baseline-vertical` (default scheduler, offload). The block applies
+`offloader/core-backend.yaml` first, so the Core pool exists (a no-op when it is
+already there; `core_pool` then sets the replicas to 3). A managed Pod that
 lands on `core-5g` counts as a Core endpoint, so 3 to 6 is accepted:
 
 ```bash
@@ -492,6 +501,7 @@ anchors_ready
 kubectl apply -f deploy/final/mobility/baseline-vertical/02-workload.yaml
 kubectl -n $NS rollout status deployment/$APP --timeout=240s
 routing_check
+kubectl apply -f offloader/core-backend.yaml
 core_pool 3 '3|4|5|6'
 ```
 
@@ -522,6 +532,7 @@ anchors_ready
 kubectl apply -f deploy/final/mobility/proposed-vertical/03-workload.yaml
 kubectl -n $NS rollout status deployment/$APP --timeout=240s
 routing_check
+kubectl apply -f offloader/core-backend.yaml
 core_pool 3 '3|4|5|6'
 ```
 
@@ -554,7 +565,9 @@ managed Deployment starts at 0 replicas, and an HPA does not act at 0, so
 `seed_managed` scales it to 1 after the Core pool check. The check has to come
 first: a managed Pod on `core-5g` would count as a Core endpoint. The Core pool
 must be exactly 0 (`-local`) or exactly 3 (`-vertical`) at that point. Traffic
-goes through the Envoy ingress for all four methods, as in mobility.
+goes through the Envoy ingress for all four methods, as in mobility. The
+`-vertical` methods apply `offloader/core-backend.yaml` first, so the Core pool
+exists before `core_pool 3` sets it.
 
 `joint/baseline-local` (CPU HPA, default scheduler, no offload):
 
@@ -627,6 +640,7 @@ kubectl apply -f deploy/final/joint/baseline-vertical/04-hpa.yaml
 kubectl -n $NS get hpa
 routing_check
 managed_warn
+kubectl apply -f offloader/core-backend.yaml
 core_pool 3 '3'
 ```
 
@@ -662,6 +676,7 @@ kubectl apply -f deploy/final/joint/proposed-vertical/05-hpa.yaml
 kubectl -n $NS get hpa
 routing_check
 managed_warn
+kubectl apply -f offloader/core-backend.yaml
 core_pool 3 '3'
 ```
 
