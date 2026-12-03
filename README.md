@@ -48,16 +48,15 @@ otherwise. Commands that run Python start with `source .venv/bin/activate`, so
 they use the project environment and not the system Python (`pip install`
 outside a venv fails on current distributions).
 
-### Python environment
+### Checkouts and Python environment
 
-`experiments/run.sh setup` creates `.venv` here and on the UE host (the host set
-as `ue_host` in `experiments/campaign.yaml`, which needs passwordless SSH and
-`sudo`):
-
-```bash
-cd /path/to/5g-kubernetes-mec-controller
-bash experiments/run.sh setup
-```
+Clone this repository on the core node and on the UE host (the host set as
+`ue_host` in `experiments/campaign.yaml`, which needs passwordless SSH and
+`sudo`). On the UE host the clone has to be at the `ue_project` path from that
+file, and both checkouts must be on the same commit: `run.sh check` stops with
+`core and UE project revisions differ` otherwise (`git pull --ff-only` on both
+fixes it). The private UE inventory goes into `.private/` of the UE checkout (see
+"UEs").
 
 Set the checkout path once. Every later block starts with
 `source "$MEC_REPO/deploy/final/env.sh"`, which sets the cluster, UE host and
@@ -68,6 +67,15 @@ terminal:
 ```bash
 echo 'export MEC_REPO=/path/to/5g-kubernetes-mec-controller' >> ~/.bashrc
 source ~/.bashrc
+```
+
+Clone it on the UE host, then create `.venv` on both machines (`run.sh setup`
+does both; the UE host needs the clone first):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+$UE "git clone https://github.com/yogarn/5g-kubernetes-mec-controller.git $UE_REPO"
+bash experiments/run.sh setup
 ```
 
 ### Images
