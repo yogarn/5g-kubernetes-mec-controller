@@ -17,7 +17,7 @@ CN-MEC node (`core-5g`). Two things are compared against plain Kubernetes:
 
 ```
 apps/pedestrian-detection/   the application (Flask + Gunicorn + ONNX Runtime)
-autoscaler/                  HPA manifests (CPU baseline and SLO-based)
+autoscaler/                  HPA policy defaults (SLO, CPU target, replica bounds), read when manifests are rendered
 placement/                   custom scheduler and descheduler (Go)
 collector/                   UE Collector, receives response times from the UEs
 telemetry/                   Prometheus, Node Exporter, Grafana, Prometheus Adapter
@@ -26,7 +26,7 @@ benchmark/                   request client that runs on the UE host
 experiments/                 campaign runner (phases, UE movement, data collection)
 utils/                       helpers used by the campaign (tc delay, UE lifecycle, sampling, plots)
 open5gs/                     changes on top of the base Open5GS testbed
-deploy/final/                rendered manifests for every experiment and method
+deploy/final/                rendered manifests for every experiment and method, and env.sh (shell helpers)
 results/                     data from the final runs used in the thesis
 ```
 
@@ -43,120 +43,625 @@ different.
 
 ## Setup
 
-Monitoring and the UE Collector:
+Everything below runs on the core node, from the repo root, unless it says
+otherwise. Commands that run Python start with `source .venv/bin/activate`, so
+they use the project environment and not the system Python (`pip install`
+outside a venv fails on current distributions).
+
+### Python environment
+
+`experiments/run.sh setup` creates `.venv` here and on the UE host (the host set
+as `ue_host` in `experiments/campaign.yaml`, which needs passwordless SSH and
+`sudo`):
 
 ```bash
-kubectl apply -f telemetry/
-kubectl apply -f collector/manifest.yaml
+cd /path/to/5g-kubernetes-mec-controller
+bash experiments/run.sh setup
 ```
 
-Scheduler and descheduler:
+Set the checkout path once. Every later block starts with
+`source "$MEC_REPO/deploy/final/env.sh"`, which sets the cluster, UE host and
+token variables, goes to the repo root, and defines the helper functions used
+in "Applying a method by hand", so a block works from any directory and in any
+terminal:
 
 ```bash
-docker build -t localhost:30500/placement-controller:latest placement
-docker push localhost:30500/placement-controller:latest
-kubectl apply -f placement/deploy.yaml
+echo 'export MEC_REPO=/path/to/5g-kubernetes-mec-controller' >> ~/.bashrc
+source ~/.bashrc
 ```
 
-The application needs the ONNX model first:
+### Images
+
+The application needs the ONNX model first. The export tools are heavy
+(PyTorch), so they go in their own venv:
 
 ```bash
+source "$MEC_REPO/deploy/final/env.sh"
+python3 -m venv .venv-export
+source .venv-export/bin/activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 pip install -r apps/pedestrian-detection/requirements-export.txt
 python apps/pedestrian-detection/export_model.py --weights yolo11n.pt --size 320
+deactivate
 docker build -t localhost:30500/pedestrian-detection:latest apps/pedestrian-detection
 docker push localhost:30500/pedestrian-detection:latest
 ```
 
-The collector and offloader images are built the same way from
-`collector/Dockerfile` and `offloader/Dockerfile` (build from the repo root).
+The manifests pin the application image by digest (`sha256:5245d82f...`). If you
+build your own, replace that digest in `offloader/core-backend.yaml` and in the
+`*-workload.yaml` files under `deploy/final/`.
 
-Python environment on the core node and on the UE host, then register the UEs
-in Open5GS:
+The scheduler, collector and offloader (build the last two from the repo root):
 
 ```bash
-bash experiments/run.sh setup
-.venv/bin/python -m utils.provision_ues --inventory path/to/inventory.yaml --apply
+source "$MEC_REPO/deploy/final/env.sh"
+docker build -t localhost:30500/placement-controller:latest placement
+docker build -f collector/Dockerfile -t localhost:30500/ue-telemetry-collector:latest .
+docker build -f offloader/Dockerfile -t localhost:30500/vertical-offloader:latest .
+for i in placement-controller ue-telemetry-collector vertical-offloader; do docker push localhost:30500/$i:latest; done
+```
+
+### Platform
+
+Namespaces and the token Secret. The token file (`token:` in
+`experiments/campaign.yaml`) must be a single non-empty line with the same
+content as the token on the UE host. `env.sh` expects it at the same path on
+core (set `TOKEN_FILE` before sourcing it if it is somewhere else):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl apply -f telemetry/00-namespace.yaml
+kubectl get namespace services >/dev/null 2>&1 || kubectl create namespace services
+kubectl -n placement get secret ue-telemetry-token >/dev/null 2>&1 || \
+  kubectl -n placement create secret generic ue-telemetry-token --from-file=token="$TOKEN_FILE"
+```
+
+Monitoring and the UE Collector. Do not apply `collector/prometheus-scrape.yaml`:
+it is a snippet to merge, and the same scrape jobs are already in
+`telemetry/03-prometheus.yaml`.
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl apply -f telemetry/01-node-exporter.yaml
+kubectl apply -f telemetry/03-prometheus.yaml
+kubectl -n placement rollout status deployment/placement-prometheus --timeout=180s
+kubectl apply -f telemetry/05-prometheus-adapter.yaml
+kubectl -n placement rollout status deployment/prometheus-adapter --timeout=180s
+kubectl apply -f collector/manifest.yaml
+kubectl -n placement rollout status deployment/ue-telemetry --timeout=180s
+kubectl get apiservice v1beta1.external.metrics.k8s.io
+```
+
+Scheduler, offloader, Core backend and Envoy ingress, in this order. The scaling
+experiment does not use any of these:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl apply -f placement/deploy.yaml
+kubectl -n placement rollout status deployment/placement-controller --timeout=180s
+kubectl apply -f offloader/manifest.yaml
+kubectl -n placement rollout status deployment/vertical-offloader --timeout=180s
+kubectl apply -f offloader/core-backend.yaml
+kubectl -n $NS rollout status deployment/$APP-core --timeout=240s
+kubectl apply -f offloader/envoy-ingress.yaml
+for n in 1 2 3; do kubectl -n $NS rollout status deployment/mec-envoy-gnb-$n --timeout=180s; done
+```
+
+If a Deployment was already running and you rebuilt its `:latest` image, `apply`
+does not pull it again. Restart it:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl -n placement rollout restart deployment/ue-telemetry deployment/placement-controller deployment/vertical-offloader
+```
+
+Give Prometheus about a minute to scrape before the first run: the adapter
+metrics only appear once the `ue-telemetry` and `kubelet-cadvisor` jobs have
+data. Then check:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl -n placement get deploy,svc
+kubectl -n $NS get deploy | grep -E 'envoy|core'
+kubectl get apiservice v1beta1.external.metrics.k8s.io
+```
+
+Expect `1/1` for `placement-prometheus`, `prometheus-adapter` and `ue-telemetry`
+(and `placement-controller`, `vertical-offloader`, `mec-envoy-gnb-1/2/3` if you
+applied them), `3/3` for `mec-placement-pedestrian-detection-core`, and the
+APIService `True`.
+
+### UEs
+
+Register the UEs in Open5GS, then check the cluster and the UE host:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+source .venv/bin/activate
+python -m utils.provision_ues --inventory path/to/inventory.yaml --apply
 bash experiments/run.sh check
 ```
 
 ## Running the experiments
 
-There are three experiments, each with 7 phases of 120 s:
+There are three experiments, each with 7 phases of 120 s per method:
 
-| Script | Experiment |
-|---|---|
-| `run-scaling-local.sh` | scaling with fixed placement (CPU HPA vs SLO-based HPA) |
-| `run-vertical-mobility.sh` | placement with 9 fixed replicas (default scheduler vs custom scheduler) |
-| `run-vertical-full.sh` | scaling and placement together |
+| Script | Experiment | Methods |
+|---|---|---|
+| `run-scaling-local.sh` | scaling with fixed placement (CPU HPA vs SLO-based HPA) | `baseline`, `proposed` |
+| `run-vertical-mobility.sh` | placement with 9 fixed replicas (default scheduler vs custom scheduler) | 4 (`baseline`/`proposed` x `-local`/`-vertical`) |
+| `run-vertical-full.sh` | scaling and placement together | 4 (same as above) |
 
-The placement and joint experiments run every method twice, without (RAN-only)
-and with vertical offloading. The scripts do everything for each method: clean
-up the previous one, apply the manifests, set the `tc` delay, start the UEs, and
-collect the data into `results/<campaign>/`.
+The placement and joint experiments run every method twice, without (RAN-only,
+`-local`) and with vertical offloading (`-vertical`).
 
-Add `--plan-only DIR` to any script to only render the manifests without
-touching the cluster. The manifests in `deploy/final/` come from that output.
+### How to run
+
+Run everything from the repo root on the core node, after the Setup section
+above (the `.venv`, the images, the platform, the UE registration, and
+passwordless SSH and `sudo` to the UE host set in `experiments/campaign.yaml`).
+The scripts and `run.sh` use `.venv` by themselves, so no `source` is needed
+for them:
+
+```bash
+cd "$MEC_REPO"
+bash experiments/run.sh check            # cluster and UE host must pass before a run
+bash run-scaling-local.sh                # or run-vertical-mobility.sh / run-vertical-full.sh
+```
+
+The scripts take no other arguments. Each one picks the campaign settings
+(a profile in `experiments/profiles.py`), names the run with a UTC timestamp
+(for example `vertical_joint_full_20261201T120000Z`), and then does the
+following for every method, one after another: clean up the previous method,
+apply its manifests, set the `tc` delay, switch the offloader mode for the
+vertical methods, start the UEs on the UE host, run the 7 phases, and collect
+the data. `run-vertical-*.sh` also opens the offloader admin port-forward by
+itself, so the offloader, the CN-MEC backend, and the Envoy ingress from the
+Setup section must already be applied. Each method has 14 minutes of traffic
+plus its own setup, so start the script in `tmux` or `screen`.
+
+The log is written to `results/<campaign>.log` and the data to
+`results/<campaign>/`. `run-vertical-*.sh` exits with the runner's non-zero
+status if the campaign fails; check the log for the cause.
+
+### Rendering the manifests only
+
+Add `--plan-only DIR` to any script to render the manifests and the UE payloads
+into `DIR` without touching the cluster (`DIR` must not exist yet):
+
+```bash
+cd "$MEC_REPO"
+bash run-vertical-full.sh --plan-only /tmp/plan
+```
+
+The manifests in `deploy/final/` come from that output. This is the only step
+that reads `autoscaler/autoscaler.yaml`: its values (SLO, CPU target, replica
+bounds, scale-down damping) are written into the rendered HPA manifests. When
+you apply `deploy/final/` by hand, that file is not used, so change it and
+render again instead of editing the rendered manifests.
+
+### Running a subset
+
+The scripts always run all methods. To run only some of them, call the runner
+directly with a profile from `experiments/profiles.py`:
+
+```bash
+cd "$MEC_REPO"
+bash experiments/run.sh my_run --profile vertical-joint-local     # only the 2 RAN-only methods
+bash experiments/run.sh my_run --profile vertical-joint-vertical  # only the 2 offloading methods
+bash experiments/run.sh my_run --profile demo-proposed-vertical   # a single method
+```
+
+The `-local` and `-vertical` profiles exist for `vertical-joint` and
+`vertical-mobility`, and `demo-<method>` exists for the joint experiment.
+The vertical profiles need the offloader admin port-forward from "Applying a
+method by hand" to be open, because only `run-vertical-*.sh` opens it for you.
 
 ## Applying a method by hand
 
 `deploy/final/<experiment>/<method>/` has the same manifests the scripts apply,
-numbered in apply order. Methods named `baseline` use the CPU HPA and/or the
-default scheduler, `proposed` use the SLO-based HPA and/or the custom scheduler.
-`-local` is RAN-only, `-vertical` is with vertical offloading.
+numbered in apply order, plus `ue-payload.json` (the phase plan for the UE
+host). Methods named `baseline` use the CPU HPA and/or the default scheduler,
+`proposed` use the SLO-based HPA and/or the custom scheduler. `-local` is
+RAN-only, `-vertical` is with vertical offloading. Run one method at a time, and
+finish its "After every method" block before starting the next.
 
-For the vertical methods the offloader, the CN-MEC backend, and the Envoy
-ingress have to be running first:
+Each block starts with `source "$MEC_REPO/deploy/final/env.sh"`. It defines these
+helpers (`declare -f NAME` shows what one does):
+
+| Helper | What it does |
+|---|---|
+| `arm_delete` | remove the previous method (HPAs, workload, Service, anchors) |
+| `anchors_ready`, `routing_check` | wait for the edge anchors, show the Service routing and Pods |
+| `offloader_local`, `offloader_vertical`, `offloader_status` | reset all sites to LOCAL, switch to vertical, show the routes |
+| `core_pool N REGEX` | reset the offloader, scale the Core pool to `N`, wait until every site reports `core_ready_endpoints` matching `REGEX` |
+| `managed_warn`, `seed_managed`, `wait_metric NAME` | joint only: check no managed Pods exist, scale the managed Deployment from 0 to 1, wait for an external metric |
+| `ue_run <experiment>/<method>` | build the payload, run `campaign_ue check` and then `run` on the UE host (blocks for all 7 phases) |
+| `ue_stop <method>`, `ue_collect` | abort the UE run, copy the UE results to `results/<campaign>-ue/` |
+
+### Once per experiment
+
+**Terminal 2** (keep open): the 10 ms inter-node delay used in every final run.
+Ctrl-C removes it.
 
 ```bash
-kubectl apply -f offloader/manifest.yaml
-kubectl apply -f offloader/core-backend.yaml
-kubectl apply -f offloader/envoy-ingress.yaml
-kubectl -n placement port-forward svc/vertical-offloader-admin 18086:8086
+source "$MEC_REPO/deploy/final/env.sh"
+source .venv/bin/activate
+python deploy/final/tools/hold_tc_delay.py 10
 ```
 
-Keep the 10 ms delay between nodes open in another terminal while testing:
+**Mobility and joint only.** Each edge node is its own zone so
+`trafficDistribution: PreferClose` keeps traffic on the same node (idempotent):
 
 ```bash
-.venv/bin/python deploy/final/tools/hold_tc_delay.py 10
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl label node gnb1 topology.kubernetes.io/zone=gnb1 --overwrite
+kubectl label node gnb-2 topology.kubernetes.io/zone=gnb-2 --overwrite
+kubectl label node gnb-3 topology.kubernetes.io/zone=gnb-3 --overwrite
+kubectl get nodes -L topology.kubernetes.io/zone
 ```
 
-Remove the previous method, then apply the new one. Example for the joint
-experiment, SLO-based scaling + custom scheduler with vertical offloading:
+**Mobility and joint only. Terminal 3** (keep open): the offloader admin port.
 
 ```bash
-APP=mec-placement-pedestrian-detection
-kubectl -n services delete hpa/$APP-baseline hpa/$APP-proposed \
-  deployment/$APP service/$APP deployment/$APP-anchor-gnb-1 \
-  deployment/$APP-anchor-gnb-2 deployment/$APP-anchor-gnb-3 --ignore-not-found --wait=true
-kubectl -n services wait --for=delete pod -l app=$APP
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl -n placement port-forward --address 127.0.0.1 svc/vertical-offloader-admin 18086:8086
+```
 
-cd deploy/final/joint/proposed-vertical
-kubectl apply -f 01-placement-configmap.yaml
-kubectl -n placement rollout restart deployment/placement-controller
-kubectl apply -f 02-adapter-configmap.yaml
+Then check the offloader (three sites, `core_ready_endpoints: 3` each) and the
+Core pool size (3):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+curl -s $A/health; echo
+offloader_status
+kubectl -n $NS get deployment $APP-core -o jsonpath='{.spec.replicas}{"\n"}'
+```
+
+### Scaling
+
+Schedule `3:1:1:1,9:3:3:3,15:5:5:5,21:7:7:7,24:8:8:8,12:4:4:4,3:1:1:1`. All Pods
+run on `core-5g` with the default scheduler. No zones, offloader or anchors.
+`ue_run` sends the traffic to the NodePort of the workload Service.
+
+`scaling/baseline` (CPU HPA, 80%):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+arm_delete
+kubectl apply -f deploy/final/scaling/baseline/01-adapter-configmap.yaml
 kubectl -n placement rollout restart deployment/prometheus-adapter
-kubectl apply -f 03-site-anchors.yaml
-kubectl apply -f 04-workload.yaml
-kubectl apply -f 05-hpa.yaml
+kubectl -n placement rollout status deployment/prometheus-adapter --timeout=120s
+kubectl apply -f deploy/final/scaling/baseline/02-workload.yaml
+kubectl -n $NS rollout status deployment/$APP --timeout=240s
+kubectl apply -f deploy/final/scaling/baseline/03-hpa.yaml
+kubectl -n $NS get hpa
+routing_check
 ```
 
-Methods without the custom scheduler have no placement ConfigMap, and the
-mobility experiment has no HPA, so just apply whatever files are in the folder
-in order. For a vertical method, switch the offloader on after the Pods are
-ready (the admin API uses the same token as the `ue-telemetry-token` Secret):
-
 ```bash
-curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"mode":"vertical"}' http://127.0.0.1:18086/mode
+source "$MEC_REPO/deploy/final/env.sh"
+ue_run scaling/baseline
 ```
 
-Then start the UEs on the UE host with the method's `ue-payload.json`. Set
-`campaign` to a run name, and for RAN-only methods replace `NODEPORT` in
-`site_urls` with the NodePort of the `mec-placement-pedestrian-detection`
-Service (vertical methods already point to the Envoy NodePorts):
+`scaling/proposed` (SLO-based HPA): the same, with `proposed` in the paths.
 
 ```bash
-sudo -n .venv/bin/python -u -m experiments.campaign_ue run < ue-payload.json
+source "$MEC_REPO/deploy/final/env.sh"
+arm_delete
+kubectl apply -f deploy/final/scaling/proposed/01-adapter-configmap.yaml
+kubectl -n placement rollout restart deployment/prometheus-adapter
+kubectl -n placement rollout status deployment/prometheus-adapter --timeout=120s
+kubectl apply -f deploy/final/scaling/proposed/02-workload.yaml
+kubectl -n $NS rollout status deployment/$APP --timeout=240s
+kubectl apply -f deploy/final/scaling/proposed/03-hpa.yaml
+kubectl -n $NS get hpa
+routing_check
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_run scaling/proposed
+```
+
+After every method:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_collect
+arm_delete
+```
+
+### Mobility
+
+Schedule `24:1:11:12,24:1:17:6,24:1:22:1,24:1:16:7,24:1:11:12,24:1:6:17,24:1:1:22`.
+No HPA. All four methods send their traffic through the Envoy ingress
+(NodePorts 31801 to 31803), also the `-local` ones: they keep the offloader in
+`local-only` and the Core pool at 0. The rendered `-local` payloads still hold a
+`NODEPORT` placeholder, so `ue_run` takes the URLs from the `-vertical` payload
+of the same method.
+
+`mobility/baseline-local` (default scheduler, no offload):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_local
+arm_delete
+kubectl apply -f deploy/final/mobility/baseline-local/01-site-anchors.yaml
+anchors_ready
+kubectl apply -f deploy/final/mobility/baseline-local/02-workload.yaml
+kubectl -n $NS rollout status deployment/$APP --timeout=240s
+routing_check
+core_pool 0 '0'
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_run mobility/baseline-local
+```
+
+`mobility/proposed-local` (custom scheduler, no offload):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_local
+arm_delete
+kubectl apply -f deploy/final/mobility/proposed-local/01-placement-configmap.yaml
+kubectl -n placement rollout restart deployment/placement-controller
+kubectl -n placement rollout status deployment/placement-controller --timeout=120s
+kubectl apply -f deploy/final/mobility/proposed-local/02-site-anchors.yaml
+anchors_ready
+kubectl apply -f deploy/final/mobility/proposed-local/03-workload.yaml
+kubectl -n $NS rollout status deployment/$APP --timeout=240s
+routing_check
+core_pool 0 '0'
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_run mobility/proposed-local
+```
+
+`mobility/baseline-vertical` (default scheduler, offload). A managed Pod that
+lands on `core-5g` counts as a Core endpoint, so 3 to 6 is accepted:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_local
+arm_delete
+kubectl apply -f deploy/final/mobility/baseline-vertical/01-site-anchors.yaml
+anchors_ready
+kubectl apply -f deploy/final/mobility/baseline-vertical/02-workload.yaml
+kubectl -n $NS rollout status deployment/$APP --timeout=240s
+routing_check
+core_pool 3 '3|4|5|6'
+```
+
+Only if the output has no `TIMEOUT` and every site shows `active_route: LOCAL`
+with `local_ready_endpoints >= 1`:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_vertical
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_run mobility/baseline-vertical
+```
+
+`mobility/proposed-vertical` (custom scheduler, offload):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_local
+arm_delete
+kubectl apply -f deploy/final/mobility/proposed-vertical/01-placement-configmap.yaml
+kubectl -n placement rollout restart deployment/placement-controller
+kubectl -n placement rollout status deployment/placement-controller --timeout=120s
+kubectl apply -f deploy/final/mobility/proposed-vertical/02-site-anchors.yaml
+anchors_ready
+kubectl apply -f deploy/final/mobility/proposed-vertical/03-workload.yaml
+kubectl -n $NS rollout status deployment/$APP --timeout=240s
+routing_check
+core_pool 3 '3|4|5|6'
+```
+
+Only if the output has no `TIMEOUT` and every site shows `active_route: LOCAL`
+with `local_ready_endpoints >= 1`:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_vertical
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_run mobility/proposed-vertical
+```
+
+After every method:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_collect
+offloader_local
+arm_delete
+```
+
+### Joint
+
+Schedule `3:1:1:1,8:1:6:1,14:1:12:1,20:1:18:1,24:1:22:1,12:1:5:6,3:1:1:1`. The
+managed Deployment starts at 0 replicas, and an HPA does not act at 0, so
+`seed_managed` scales it to 1 after the Core pool check. The check has to come
+first: a managed Pod on `core-5g` would count as a Core endpoint. The Core pool
+must be exactly 0 (`-local`) or exactly 3 (`-vertical`) at that point. Traffic
+goes through the Envoy ingress for all four methods, as in mobility.
+
+`joint/baseline-local` (CPU HPA, default scheduler, no offload):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_local
+arm_delete
+kubectl apply -f deploy/final/joint/baseline-local/01-adapter-configmap.yaml
+kubectl -n placement rollout restart deployment/prometheus-adapter
+kubectl -n placement rollout status deployment/prometheus-adapter --timeout=120s
+kubectl apply -f deploy/final/joint/baseline-local/02-site-anchors.yaml
+anchors_ready
+kubectl apply -f deploy/final/joint/baseline-local/03-workload.yaml
+wait_metric mec_baseline_cpu_dynamic_replicas_fixed3
+kubectl apply -f deploy/final/joint/baseline-local/04-hpa.yaml
+kubectl -n $NS get hpa
+routing_check
+managed_warn
+core_pool 0 '0'
+seed_managed
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_run joint/baseline-local
+```
+
+`joint/proposed-local` (SLO-based HPA, custom scheduler, no offload):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_local
+arm_delete
+kubectl apply -f deploy/final/joint/proposed-local/01-placement-configmap.yaml
+kubectl -n placement rollout restart deployment/placement-controller
+kubectl -n placement rollout status deployment/placement-controller --timeout=120s
+kubectl apply -f deploy/final/joint/proposed-local/02-adapter-configmap.yaml
+kubectl -n placement rollout restart deployment/prometheus-adapter
+kubectl -n placement rollout status deployment/prometheus-adapter --timeout=120s
+kubectl apply -f deploy/final/joint/proposed-local/03-site-anchors.yaml
+anchors_ready
+kubectl apply -f deploy/final/joint/proposed-local/04-workload.yaml
+kubectl apply -f deploy/final/joint/proposed-local/05-hpa.yaml
+kubectl -n $NS get hpa
+routing_check
+managed_warn
+core_pool 0 '0'
+seed_managed
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_run joint/proposed-local
+```
+
+`joint/baseline-vertical` (CPU HPA, default scheduler, offload):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_local
+arm_delete
+kubectl apply -f deploy/final/joint/baseline-vertical/01-adapter-configmap.yaml
+kubectl -n placement rollout restart deployment/prometheus-adapter
+kubectl -n placement rollout status deployment/prometheus-adapter --timeout=120s
+kubectl apply -f deploy/final/joint/baseline-vertical/02-site-anchors.yaml
+anchors_ready
+kubectl apply -f deploy/final/joint/baseline-vertical/03-workload.yaml
+wait_metric mec_baseline_cpu_dynamic_replicas_fixed6
+kubectl apply -f deploy/final/joint/baseline-vertical/04-hpa.yaml
+kubectl -n $NS get hpa
+routing_check
+managed_warn
+core_pool 3 '3'
+```
+
+Only if the output has no `TIMEOUT` (exactly 3 Core endpoints at every site):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_vertical
+seed_managed
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_run joint/baseline-vertical
+```
+
+`joint/proposed-vertical` (SLO-based HPA, custom scheduler, offload):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_local
+arm_delete
+kubectl apply -f deploy/final/joint/proposed-vertical/01-placement-configmap.yaml
+kubectl -n placement rollout restart deployment/placement-controller
+kubectl -n placement rollout status deployment/placement-controller --timeout=120s
+kubectl apply -f deploy/final/joint/proposed-vertical/02-adapter-configmap.yaml
+kubectl -n placement rollout restart deployment/prometheus-adapter
+kubectl -n placement rollout status deployment/prometheus-adapter --timeout=120s
+kubectl apply -f deploy/final/joint/proposed-vertical/03-site-anchors.yaml
+anchors_ready
+kubectl apply -f deploy/final/joint/proposed-vertical/04-workload.yaml
+kubectl apply -f deploy/final/joint/proposed-vertical/05-hpa.yaml
+kubectl -n $NS get hpa
+routing_check
+managed_warn
+core_pool 3 '3'
+```
+
+Only if the output has no `TIMEOUT` (exactly 3 Core endpoints at every site):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_vertical
+seed_managed
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_run joint/proposed-vertical
+```
+
+After every method:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_collect
+offloader_local
+arm_delete
+```
+
+### While the UE runs
+
+Traffic starts when the UE log prints a line starting with `[RUN]`. In another
+terminal, each block independent:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl -n $NS get pods -o wide -w
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl -n $NS get hpa -w          # scaling and joint
+```
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_status                   # mobility and joint; repeat
+```
+
+The `proposed` HPA reads this metric, which shows up about 90 s after `[RUN]`:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+for i in $(seq 1 24); do kubectl get --raw /apis/external.metrics.k8s.io/v1beta1/namespaces/$NS/ue_p90_excess_latency_120ms_seconds | jq -e '.items[0].value' && break; sleep 5; done
+```
+
+Abort the UE run (use the method folder name, for example `baseline` or
+`proposed-vertical`):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+ue_stop proposed-vertical
 ```
 
 ## Results
@@ -173,3 +678,68 @@ The main files per method:
 - `*-hpa.yaml`, `*-workload.yaml`: manifests applied for that method
 
 Plots are in `results/<experiment>/plots/`.
+
+A by-hand run only produces the raw UE data in `results/<campaign>-ue/`. The
+metric samplers, the telemetry check and the summaries come from the campaign
+runner (`run-*.sh`).
+
+## Teardown
+
+Remove things in the reverse order of the Setup, so nothing is left pointing at
+something that is already gone.
+
+**After each method** (scripts do this themselves; by hand use the "After every
+method" block above).
+
+**After an experiment.** Offloader to LOCAL first, then put the Core pool back to
+its original 3 replicas (mobility and joint):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_local
+kubectl -n $NS scale deployment/$APP-core --replicas=3
+kubectl -n $NS rollout status deployment/$APP-core --timeout=180s
+kubectl -n $NS get deployment $APP-core
+```
+
+Stop the tc helper (Ctrl-C in terminal 2, which removes the delay) and the
+port-forward (Ctrl-C in terminal 3). Check that the zones are unchanged:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl get nodes -L topology.kubernetes.io/zone
+```
+
+**Platform.** Prometheus keeps its history inside the Pod, so this drops it. The
+`placement` and `services` namespaces and the `ue-telemetry-token` Secret stay.
+Finish or clean up any running method first.
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+offloader_local 2>/dev/null || true
+kubectl delete -f offloader/envoy-ingress.yaml --ignore-not-found=true
+kubectl delete -f offloader/core-backend.yaml --ignore-not-found=true
+kubectl delete -f offloader/manifest.yaml --ignore-not-found=true
+kubectl delete -f placement/deploy.yaml --ignore-not-found=true
+kubectl delete -f collector/manifest.yaml --ignore-not-found=true
+kubectl delete -f telemetry/05-prometheus-adapter.yaml --ignore-not-found=true
+kubectl delete -f telemetry/03-prometheus.yaml --ignore-not-found=true
+kubectl delete -f telemetry/01-node-exporter.yaml --ignore-not-found=true
+```
+
+To remove the namespaces as well (this also deletes Grafana if you deployed it
+from `telemetry/04-grafana.yaml`):
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
+kubectl -n placement delete secret ue-telemetry-token --ignore-not-found=true
+kubectl delete -f telemetry/00-namespace.yaml --ignore-not-found=true
+```
+
+**Python environments.** Leave any activated venv, and remove the ones you no
+longer need (the UE host has its own `.venv` in `ue_project`):
+
+```bash
+deactivate 2>/dev/null || true
+cd "$MEC_REPO" && rm -rf .venv .venv-export
+```

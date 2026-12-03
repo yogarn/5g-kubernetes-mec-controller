@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.venv-export/
 results/*
 !results/scaling/
 !results/mobility/
@@ -16,3 +17,6 @@ apps/pedestrian-detection/models/*.onnx
 # Compiled Go controller binary; reproduce with `cd placement && go build ./cmd/placement-controller`.
 placement/placement-controller
 
+
+# Personal study notes, not for the public repo.
+notes/
