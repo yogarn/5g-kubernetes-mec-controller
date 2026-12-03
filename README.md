@@ -186,12 +186,49 @@ APIService `True`.
 
 ### UEs
 
-Register the UEs in Open5GS, then check the cluster and the UE host:
+The UEs need a private inventory file. It is not in this repo, because it holds
+the UE keys (`.private/` is git-ignored). The campaign reads it on the UE host
+from the `inventory:` path in `experiments/campaign.yaml`.
+
+The file has a single `subscribers` list. Each entry has exactly `gnb1`, `gnb2`
+and `gnb3`, each with the path of a UERANSIM config (relative to the inventory)
+and the IPv4 address that UE gets at that site:
+
+```yaml
+subscribers:
+  - gnb1: {config: ue-001-gnb1.yaml, ip: <IPv4 of the UE at gNB-1>}
+    gnb2: {config: ue-001-gnb2.yaml, ip: <IPv4 of the UE at gNB-2>}
+    gnb3: {config: ue-001-gnb3.yaml, ip: <IPv4 of the UE at gNB-3>}
+```
+
+The three configs of a subscriber must share the same `supi` (`imsi-` followed by
+15 digits), `key`, `op` (with `opType: OPC`), `amf` and slice SST, and each one
+needs exactly one IPv4 session with its own `apn` (a different DNN per site) and
+no `sd`. All addresses must be distinct.
+
+Register the subscribers in Open5GS's MongoDB (it connects to
+`mongodb://127.0.0.1:27017/`; set `OPEN5GS_MONGO_URI` to change that). Run it on a
+machine that has the inventory; without `--inventory` it reads
+`~/.config/5g-mec/ue-inventory.yaml`. The first command only checks and prints
+the plan, the second inserts:
 
 ```bash
 source "$MEC_REPO/deploy/final/env.sh"
 source .venv/bin/activate
-python -m utils.provision_ues --inventory path/to/inventory.yaml --apply
+INVENTORY=~/.config/5g-mec/ue-inventory.yaml   # your private inventory
+python -m utils.provision_ues --inventory "$INVENTORY" --verbose
+python -m utils.provision_ues --inventory "$INVENTORY" --apply
+```
+
+Skip this if the UEs are already registered (for example on the testbed used for
+the final runs). It refuses to insert an IMSI or address that already exists, so
+the check above fails with `existing subscriber IMSIs or static addresses
+conflict`; that means you are done with this step.
+
+Then check the cluster and the UE host:
+
+```bash
+source "$MEC_REPO/deploy/final/env.sh"
 bash experiments/run.sh check
 ```
 
